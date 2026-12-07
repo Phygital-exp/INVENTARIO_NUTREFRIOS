@@ -221,6 +221,15 @@ async function buscarPunto(sap) {
     return codigo ? (await obtenerPuntos()).get(codigo) || null : null;
 }
 
+// Igual que buscarPunto, pero si no está en caché vuelve a consultar la base una vez
+// (por si el punto se creó hace menos de CACHE_MS)
+async function buscarPuntoActualizado(sap) {
+    const punto = await buscarPunto(sap);
+    if (punto) return punto;
+    cachePdv = { datos: null, expira: 0 };
+    return buscarPunto(sap);
+}
+
 // ========== USUARIOS E INGRESOS AL PUNTO ==========
 async function buscarUsuario(cedula) {
     const usuarios = await consultarColeccion(COLECCIONES.usuarios, { CEDULA: cedula });
@@ -244,6 +253,24 @@ async function obtenerIngresoOError(id) {
 }
 
 const estaEnPunto = ingreso => normalizarEstado(ingreso.ESTADO) === PDV_EN_PUNTO;
+
+// Cuando el chatbot no encuentra el punto guarda la expresión sin resolver en vez del valor,
+// p. ej. SAP: [][0]["SAP"] o CIUDAD_PDV: [][0]["CIUDAD"]. Esos ingresos no se pueden usar para registrar
+// inventario: copiarían esos valores en cada producto de registro_inventario_nutrefrios.
+const MENSAJE_INGRESO_INCOMPLETO = "Tu ingreso al punto quedó incompleto, vuelve a seleccionar el punto en el chatbot.";
+const esExpresionSinResolver = valor => /\]\s*\[/.test(String(valor ?? ""));
+
+async function exigirIngresoValido(ingreso) {
+    const sap = textoONulo(ingreso.SAP);
+    if (!soloDigitos(sap)) {
+        console.warn(`⚠️ Ingreso ${ingreso._id} con SAP inválido: ${JSON.stringify(ingreso.SAP)}`);
+        throw new ErrorApi(422, MENSAJE_INGRESO_INCOMPLETO);
+    }
+    if (!(await buscarPuntoActualizado(sap))) {
+        console.warn(`⚠️ Ingreso ${ingreso._id} con SAP ${sap} que no existe en pdv_nutrefrios`);
+        throw new ErrorApi(422, MENSAJE_INGRESO_INCOMPLETO);
+    }
+}
 
 function exigirEnPunto(ingreso) {
     if (!estaEnPunto(ingreso)) {
@@ -271,8 +298,10 @@ async function catalogoDeVisita(ingreso) {
 
 // registro_ingreso_nutrefrios: { CEDULA, NOMBRE, SAP, NOMBRE_PDV, CIUDAD_PDV, FECHA, id (teléfono),
 //                                session_id, ESTADO, created }
-const nombrePdvDe = ingreso => ingreso.NOMBRE_PDV ?? ingreso.PDV ?? null;
-const ciudadPdvDe = ingreso => ingreso.CIUDAD_PDV ?? ingreso.CIUDAD ?? null;
+// Una expresión sin resolver del chatbot se trata como vacía, para completarla con pdv_nutrefrios
+const valorDelIngreso = valor => (esExpresionSinResolver(valor) ? null : valor ?? null);
+const nombrePdvDe = ingreso => valorDelIngreso(ingreso.NOMBRE_PDV) ?? valorDelIngreso(ingreso.PDV);
+const ciudadPdvDe = ingreso => valorDelIngreso(ingreso.CIUDAD_PDV) ?? valorDelIngreso(ingreso.CIUDAD);
 
 // "+573187273226" -> "3187273226": quita el indicativo de Colombia solo si queda un número de 10 dígitos
 function telefonoSinIndicativo(valor) {
@@ -291,16 +320,18 @@ async function datosPersonaYPunto(ingreso) {
         nombre = textoONulo(usuario && usuario.NOMBRE);
     }
     let ciudad = textoONulo(ciudadPdvDe(ingreso));
-    if (ciudad === null) {
+    let nombrePdv = nombrePdvDe(ingreso);
+    if (ciudad === null || nombrePdv === null) {
         const punto = await buscarPunto(ingreso.SAP);
-        ciudad = textoONulo(punto && punto.CIUDAD);
+        if (ciudad === null) ciudad = textoONulo(punto && punto.CIUDAD);
+        if (nombrePdv === null) nombrePdv = textoONulo(punto && punto.PDV);
     }
     return {
         TELEFONO: telefonoSinIndicativo(ingreso.id ?? ingreso.TELEFONO),
         CEDULA: ingreso.CEDULA ?? null,
         NOMBRE_USUARIO: nombre,
         SAP: ingreso.SAP ?? null,
-        PDV: nombrePdvDe(ingreso),
+        PDV: nombrePdv,
         CIUDAD_PDV: ciudad,
     };
 }
@@ -468,6 +499,8 @@ app.post("/api/registros", manejar(async (req, res) => {
             "Tu último punto de venta ya está cerrado. Selecciona en el chatbot el nuevo punto que vas a visitar.");
     }
 
+    await exigirIngresoValido(ingreso);
+
     const idRegistro = idRegistroDe(ingreso);
     await exigirSinInventarioHoy(ingreso, idRegistro);
     const docs = await documentosDeVisita(idRegistro);
@@ -513,6 +546,7 @@ app.put("/api/registros/:id/producto", manejar(async (req, res) => {
     const registro = await conBloqueo(`visita:${id}`, async () => {
         const ingreso = await obtenerIngresoOError(id);
         exigirEnPunto(ingreso);
+        await exigirIngresoValido(ingreso);
         const idRegistro = idRegistroDe(ingreso);
         await exigirSinInventarioHoy(ingreso, idRegistro);
         const canal = await canalDe(ingreso);
@@ -586,6 +620,7 @@ app.post("/api/registros/:id/marcas/:marca/finalizar", manejar(async (req, res) 
     const resultado = await conBloqueo(`visita:${id}`, async () => {
         const ingreso = await obtenerIngresoOError(id);
         exigirEnPunto(ingreso);
+        await exigirIngresoValido(ingreso);
         const idRegistro = idRegistroDe(ingreso);
         await exigirSinInventarioHoy(ingreso, idRegistro);
         const catalogo = await catalogoDeVisita(ingreso);
